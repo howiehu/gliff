@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """Exercise the real PulseAudio-compatible receiver using synthetic audio.
 
-Pass a receiver command to test over SSH, or use the local debug binary.
+Pass a receiver command to test transport, or use the local debug binary.
+Use --audio-host when the receiver runs on a different audio server.
 Requires a running PipeWire/PulseAudio session and parec/pactl.
 """
+import argparse
 import array
 import math
 from pathlib import Path
 import select
+import shlex
 import subprocess
-import sys
 import threading
 import time
 
 
-def pulse(*args):
-    return subprocess.check_output(["pactl", *args], text=True).strip()
+def audio_command(host, *args):
+    return ["ssh", "-T", "--", host, shlex.join(args)] if host else list(args)
 
 
-def test(command):
+def test(command, audio_host):
+    def pulse(*args):
+        return subprocess.check_output(audio_command(audio_host, "pactl", *args), text=True).strip()
+
     previous = pulse("get-default-source")
     receiver = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     recorder = None
@@ -28,8 +33,8 @@ def test(command):
         source = pulse("get-default-source")
         assert source.startswith("gliff_mic_") and source != previous
         recorder = subprocess.Popen(
-            ["parec", "--device", source, "--raw", "--format=s16le", "--rate=48000",
-             "--channels=1", "--latency-msec=30"],
+            audio_command(audio_host, "parec", "--device", source, "--raw", "--format=s16le",
+                          "--rate=48000", "--channels=1", "--latency-msec=30"),
             stdout=subprocess.PIPE,
         )
         captured = bytearray()
@@ -79,6 +84,9 @@ def test(command):
 
 
 def lifecycle(command):
+    def pulse(*args):
+        return subprocess.check_output(["pactl", *args], text=True).strip()
+
     previous = pulse("get-default-source")
     receiver = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
@@ -103,6 +111,15 @@ def lifecycle(command):
 if __name__ == "__main__":
     root = Path(__file__).resolve().parent.parent
     local = [str(root / "target/debug/gliff-server"), "--microphone-stdio"]
-    test(sys.argv[1:] or local)
-    if len(sys.argv) == 1:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audio-host", help="SSH host on which to inspect and record the virtual source")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="receiver command")
+    args = parser.parse_args()
+    command = args.command
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if args.audio_host and not command:
+        parser.error("--audio-host requires a receiver command")
+    test(command or local, args.audio_host)
+    if not command:
         lifecycle(local)

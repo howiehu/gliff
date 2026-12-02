@@ -1,7 +1,7 @@
 //! Optional microphone capture for the foreground SSH session. No recording
 //! is written to disk; dropping the handle ends the capture and SSH stream.
 use anyhow::{bail, Context, Result};
-use gliff_transport::{spawn_microphone_ssh, SshTarget};
+use gliff_transport::{spawn_microphone_ssh, SshStream, SshTarget};
 use std::process::Stdio;
 use std::sync::{
     atomic::{AtomicU8, Ordering},
@@ -78,10 +78,40 @@ impl Microphone {
 async fn forward(
     target: SshTarget,
     source: Option<String>,
+    stopped: oneshot::Receiver<()>,
+    state: &AtomicU8,
+) -> Result<()> {
+    let ssh = spawn_microphone_ssh(&target).context("open microphone SSH channel")?;
+    forward_channel(ssh, source, stopped, state).await
+}
+
+async fn forward_channel(
+    mut ssh: SshStream,
+    source: Option<String>,
+    stopped: oneshot::Receiver<()>,
+    state: &AtomicU8,
+) -> Result<()> {
+    let result = share(&mut ssh, source, stopped, state).await;
+    // Even a cancelled handshake must wait for the receiver's lease to be
+    // released before the UI can start a replacement channel.
+    drop(ssh.stdin);
+    match tokio::time::timeout(Duration::from_secs(5), ssh.child.wait()).await {
+        Ok(wait) => result.and(wait.context("wait for microphone receiver").map(|_| ())),
+        Err(_) => {
+            let _ = ssh.child.kill().await;
+            result.and(Err(anyhow::anyhow!(
+                "microphone receiver shutdown timed out"
+            )))
+        }
+    }
+}
+
+async fn share(
+    ssh: &mut SshStream,
+    source: Option<String>,
     mut stopped: oneshot::Receiver<()>,
     state: &AtomicU8,
 ) -> Result<()> {
-    let mut ssh = spawn_microphone_ssh(&target).context("open microphone SSH channel")?;
     let mut ready = [0; 6];
     tokio::select! {
         _ = &mut stopped => return Ok(()),
@@ -138,9 +168,6 @@ async fn forward(
         }
     };
     drop(capture);
-    drop(ssh.stdin);
-    // EOF lets the server drain and remove its virtual microphone.
-    let _ = tokio::time::timeout(Duration::from_secs(3), ssh.child.wait()).await;
     result
 }
 
@@ -151,6 +178,29 @@ fn is_microphone_source(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_handshake_waits_for_receiver_cleanup() {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "cat >/dev/null; sleep 0.2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let ssh = SshStream {
+            stdin: child.stdin.take().unwrap(),
+            stdout: child.stdout.take().unwrap(),
+            child,
+        };
+        let (stop, stopped) = oneshot::channel();
+        drop(stop);
+        let start = std::time::Instant::now();
+        forward_channel(ssh, None, stopped, &AtomicU8::new(CONNECTING))
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(200));
+    }
 
     #[test]
     fn capture_requires_a_named_non_monitor_source() {

@@ -4,14 +4,16 @@ use anyhow::{bail, Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::signal::unix::{signal, SignalKind};
 
 const PRIME_BYTES: u64 = 28_800; // 300 ms of 48 kHz, mono s16le PCM.
 
-fn pulse(args: &[&str]) -> Result<String> {
+fn pulse(runtime: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("pactl")
+        .env("XDG_RUNTIME_DIR", runtime)
         .args(args)
         .output()
         .context("run pactl")?;
@@ -28,7 +30,8 @@ fn pulse(args: &[&str]) -> Result<String> {
 struct Source {
     name: String,
     sink: String,
-    previous: Option<String>,
+    previous: String,
+    runtime: PathBuf,
     sink_module: Option<String>,
     source_module: Option<String>,
     _lock: Flock<File>,
@@ -36,12 +39,12 @@ struct Source {
 
 impl Source {
     fn create() -> Result<Self> {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+        let runtime = hypr_ipc::runtime_dir()?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(std::path::Path::new(&runtime).join("gliff-microphone.lock"))?;
+            .open(runtime.join("gliff-microphone.lock"))?;
         let lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
             anyhow::anyhow!("another microphone session is active: {error}")
         })?;
@@ -49,30 +52,38 @@ impl Source {
         let mut source = Self {
             name: format!("gliff_mic_{pid}"),
             sink: format!("gliff_mic_transport_{pid}"),
-            previous: pulse(&["get-default-source"]).ok(),
+            previous: pulse(&runtime, &["get-default-source"])
+                .context("read previous default input")?,
+            runtime,
             sink_module: None,
             source_module: None,
             _lock: lock,
         };
-        source.sink_module = Some(pulse(&[
-            "load-module",
-            "module-null-sink",
-            &format!("sink_name={}", source.sink),
-            "rate=48000",
-            "channels=1",
-            "channel_map=mono",
-            "sink_properties=device.description=Gliff_Mic_Transport",
-        ])?);
-        source.source_module = Some(pulse(&[
-            "load-module",
-            "module-remap-source",
-            &format!("master={}.monitor", source.sink),
-            &format!("source_name={}", source.name),
-            "channels=1",
-            "channel_map=mono",
-            "source_properties=device.description=Gliff_Virtual_Microphone",
-        ])?);
-        pulse(&["set-default-source", &source.name])?;
+        source.sink_module = Some(pulse(
+            &source.runtime,
+            &[
+                "load-module",
+                "module-null-sink",
+                &format!("sink_name={}", source.sink),
+                "rate=48000",
+                "channels=1",
+                "channel_map=mono",
+                "sink_properties=device.description=Gliff_Mic_Transport",
+            ],
+        )?);
+        source.source_module = Some(pulse(
+            &source.runtime,
+            &[
+                "load-module",
+                "module-remap-source",
+                &format!("master={}.monitor", source.sink),
+                &format!("source_name={}", source.name),
+                "channels=1",
+                "channel_map=mono",
+                "source_properties=device.description=Gliff_Virtual_Microphone",
+            ],
+        )?);
+        pulse(&source.runtime, &["set-default-source", &source.name])?;
         Ok(source)
     }
 }
@@ -80,16 +91,20 @@ impl Source {
 impl Drop for Source {
     fn drop(&mut self) {
         // Do not override a source explicitly selected while sharing.
-        if pulse(&["get-default-source"]).as_deref().ok() == Some(&self.name) {
-            if let Some(previous) = &self.previous {
-                let _ = pulse(&["set-default-source", previous]);
+        if pulse(&self.runtime, &["get-default-source"])
+            .as_deref()
+            .ok()
+            == Some(&self.name)
+        {
+            if let Err(error) = pulse(&self.runtime, &["set-default-source", &self.previous]) {
+                tracing::warn!(%error, "failed to restore previous microphone");
             }
         }
         for module in [&self.source_module, &self.sink_module]
             .into_iter()
             .flatten()
         {
-            if let Err(error) = pulse(&["unload-module", module]) {
+            if let Err(error) = pulse(&self.runtime, &["unload-module", module]) {
                 tracing::warn!(%error, "failed to remove microphone module");
             }
         }
@@ -108,7 +123,7 @@ pub fn run() -> Result<()> {
         println!("READY");
         std::io::stdout().flush()?;
         tokio::select! {
-            result = receive(&source.sink) => result,
+            result = receive(&source.runtime, &source.sink) => result,
             _ = hangup.recv() => Ok(()),
             _ = terminate.recv() => Ok(()),
             _ = interrupt.recv() => Ok(()),
@@ -119,7 +134,7 @@ pub fn run() -> Result<()> {
     result
 }
 
-async fn receive(sink: &str) -> Result<()> {
+async fn receive(runtime: &Path, sink: &str) -> Result<()> {
     let mut input = tokio::io::stdin();
     let mut prime = Vec::with_capacity(PRIME_BYTES as usize);
     (&mut input)
@@ -130,6 +145,7 @@ async fn receive(sink: &str) -> Result<()> {
         return Ok(());
     }
     let mut play = tokio::process::Command::new("pacat")
+        .env("XDG_RUNTIME_DIR", runtime)
         .args([
             "--playback",
             "--device",
@@ -147,11 +163,23 @@ async fn receive(sink: &str) -> Result<()> {
         .spawn()
         .context("run pacat")?;
     let mut audio = play.stdin.take().context("pacat stdin")?;
-    audio.write_all(&prime).await?;
-    tokio::io::copy(&mut input, &mut audio).await?;
-    drop(audio);
-    if !play.wait().await?.success() {
-        bail!("audio playback exited unsuccessfully");
+    let transfer = async {
+        audio.write_all(&prime).await?;
+        tokio::io::copy(&mut input, &mut audio).await?;
+        drop(audio);
+        Ok::<_, std::io::Error>(())
+    };
+    tokio::select! {
+        biased;
+        result = transfer => {
+            result?;
+            if !play.wait().await?.success() {
+                bail!("audio playback exited unsuccessfully");
+            }
+            Ok(())
+        }
+        status = play.wait() => {
+            bail!("audio playback exited before input ended: {}", status?);
+        }
     }
-    Ok(())
 }
